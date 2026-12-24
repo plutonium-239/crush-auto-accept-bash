@@ -1,6 +1,6 @@
 """Settings for the hooks, read from the user's config file.
 
-The file is `~/.local/config/crush-auto-accept-bash/config.toml`. A
+The file is `~/.config/crush-auto-accept-bash/config.toml`. A
 missing or invalid value falls back to its default with a warning on
 stderr, so the hook never fails on its own settings.
 """
@@ -11,7 +11,7 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
-CONFIG_DIR = Path.home() / ".local" / "config" / "crush-auto-accept-bash"
+CONFIG_DIR = Path.home() / ".config" / "crush-auto-accept-bash"
 CONFIG_PATH = CONFIG_DIR / "config.toml"
 AUTONOMY_DEFAULT = "read_only"
 

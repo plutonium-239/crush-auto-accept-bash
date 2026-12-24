@@ -34,7 +34,7 @@ chose when a prompt was shown.
 ## Install
 
 1. Copy `config.example.toml` to
-   `~/.local/config/crush-auto-accept-bash/config.toml` and fill in
+   `~/.config/crush-auto-accept-bash/config.toml` and fill in
    `openrouter_api_key`. The hook never prompts for it.
 2. Install the plugin, which registers both hooks for `bash`:
 
@@ -53,7 +53,7 @@ config. Two registrations mean two API calls per command.
 
 ## Config
 
-One file: `~/.local/config/crush-auto-accept-bash/config.toml`. It is read
+One file: `~/.config/crush-auto-accept-bash/config.toml`. It is read
 on every hook run. A missing file or an invalid value falls back to its
 default, and the hook still runs.
 

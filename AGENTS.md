@@ -27,7 +27,7 @@ Run all of these from the repo root.
 
 - `--scores` adds a bar chart of every score. Without it you get one line per command.
 - `--no-project` stops uv from looking for a project in parent directories.
-- Both `eval.py` and the hooks read `~/.local/config/crush-auto-accept-bash/config.toml`.
+- Both `eval.py` and the hooks read `~/.config/crush-auto-accept-bash/config.toml`.
   `eval.py` exits with code 1 when `openrouter_api_key` is missing.
 - `eval.py` makes one paid API call per sample. Do not run it after every small
   edit. Batch the changes and run it once, when the owner agrees.
