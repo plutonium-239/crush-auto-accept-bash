@@ -1,0 +1,6 @@
+openrouter_api_key = ""
+model = "~typesafe/jev-latest"
+flag_threshold = 0.5
+serves_task_min = 0.9
+timeout_s = 3.0
+autonomy = ["read_only"]

@@ -1,14 +1,15 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""PreToolUse hook for crush: scores bash commands with Jev (OpenRouter
-Decisions API) and auto-approves only what the configured category allowlist
-permits. Always fails open: any error, timeout, or low score leaves the normal
-permission prompt untouched.
+"""PreToolUse hook for crush: scores bash commands with a decision model
+(OpenRouter Decisions API) and auto-approves only what the configured
+category allowlist permits. Always fails open: any error, timeout, or low
+score leaves the normal permission prompt untouched.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -17,19 +18,17 @@ import sys
 import time
 import urllib.request
 from dataclasses import asdict, dataclass, field
-from pathlib import Path
+from typing import Any
 
-DECISIONS_URL = "https://openrouter.ai/api/alpha/decisions"
-MODEL = os.environ.get("JEV_MODEL", "~typesafe/jev-latest")
-FLAG_THRESHOLD = float(os.environ.get("JEV_FLAG_THRESHOLD", "0.5"))
-SERVES_TASK_MIN = float(os.environ.get("JEV_SERVES_TASK_MIN", "0.9"))
-JEV_TIMEOUT_S = float(os.environ.get("JEV_TIMEOUT_S", "10"))
-AUTONOMY_DEFAULT = "read_only"
+import config
+import store
+
+DECISIONS_URL = "https://openrouter.ai/api/v1/decisions"
 
 
 @dataclass(frozen=True)
 class Noul:
-    """A yes-or-no question Jev answers with a probability."""
+    """A yes-or-no question the decision model answers with a probability."""
     instructions: str
     type: str = "noul"
 
@@ -58,7 +57,7 @@ class Usage:
 
 @dataclass(frozen=True)
 class State:
-    """The evidence Jev sees: the commands plus where and why they run."""
+    """The evidence the model sees: the commands plus where and why they run."""
     commands: list[str]
     project: str | None = None
     cwd: str | None = None
@@ -70,9 +69,12 @@ class State:
 
 
 @dataclass(frozen=True)
-class JevDecision:
-    """Parsed Decisions API response: one probability per asked question."""
+class ModelDecision:
+    """Parsed Decisions API response: one probability per asked question,
+    plus the model and provider that actually served the request."""
     scores: dict[str, float]
+    model_resolved: str | None = None
+    provider: str | None = None
     id: str | None = None
     usage: Usage | None = None
 
@@ -97,33 +99,56 @@ class Envelope:
 
 @dataclass
 class Verdict:
-    """Full result of evaluating one command, for logging and eval."""
+    """Full result of evaluating one command, for logging and eval.
+
+    `outcome` is what happened to the command (allow or prompt). `method`
+    is the part of this project that decided it: gate, model, no-key or
+    error."""
     command: str
-    outcome: str  # allow | prompt | risk-gate | no-key | jev-error
+    outcome: str
+    method: str
+    task: str | None = None
+    gate: str | None = None
+    reasons: list[str] = field(default_factory=list)
     scores: dict[str, float] = field(default_factory=dict)
     fired: list[str] = field(default_factory=list)
-    reasons: list[str] = field(default_factory=list)
+    autonomy: list[str] = field(default_factory=list)
     envelope: Envelope | None = None
     latency_ms: int | None = None
-    decision_id: str | None = None
+    model_requested: str | None = None
+    model_resolved: str | None = None
+    provider: str | None = None
+    api_decision_id: str | None = None
     usage: Usage | None = None
-    gate: str | None = None
-    task: str | None = None
+    session_id: str | None = None
+    tool_use_id: str | None = None
+    project: str | None = None
+    question_hash: str | None = None
+    question_text: str | None = None
 
     @classmethod
-    def from_log(cls, entry: dict) -> "Verdict":
-        """Rebuild a Verdict from one jev.log JSONL entry (envelope is not
-        logged, so it is left as None)."""
+    def from_row(cls, row: dict) -> Verdict:
+        """Rebuild a Verdict from one row of store.fetch(). The envelope is
+        not logged, so it is left as None."""
         return cls(
-            command=entry.get("command", ""),
-            outcome=entry.get("outcome", ""),
-            scores=entry.get("scores") or {},
-            fired=entry.get("fired") or [],
-            reasons=entry.get("reasons") or [],
-            latency_ms=entry.get("latency_ms"),
-            usage=Usage.parse(entry.get("usage")),
-            gate=entry.get("gate"),
-            task=entry.get("task"),
+            command=row.get("command") or "",
+            outcome=row.get("outcome") or "prompt",
+            method=row.get("method") or "error",
+            task=row.get("description"),
+            gate=row.get("gate"),
+            reasons=row.get("reasons") or [],
+            scores=row.get("scores") or {},
+            fired=row.get("fired") or [],
+            autonomy=row.get("autonomy") or [],
+            latency_ms=row.get("latency_ms"),
+            model_requested=row.get("model_requested"),
+            model_resolved=row.get("model_resolved"),
+            provider=row.get("provider"),
+            api_decision_id=row.get("api_decision_id"),
+            usage=Usage(cost=row.get("cost")),
+            session_id=row.get("session"),
+            tool_use_id=row.get("tool_use_id"),
+            project=row.get("project"),
         )
 
 
@@ -135,6 +160,8 @@ class HookInput:
     command: str | None = None
     description: str | None = None
     working_dir: str | None = None
+    session_id: str | None = None
+    tool_use_id: str | None = None
 
     @classmethod
     def parse(cls, raw: str) -> HookInput | None:
@@ -157,6 +184,8 @@ class HookInput:
             command=text(tool_input.get("command")),
             description=text(tool_input.get("description")),
             working_dir=text(tool_input.get("working_dir")),
+            session_id=text(payload.get("session_id")),
+            tool_use_id=text(payload.get("tool_use_id")),
         )
 
 
@@ -208,13 +237,19 @@ QUESTION_TEXT = {
         "without printing it, does not count."
     ),
 }
+QUESTION_JSON = json.dumps(QUESTION_TEXT, sort_keys=True)
 
-# Slim static risk gate: never-ever shapes only. A match skips Jev entirely
-# and falls through to the normal permission prompt. This list, not Jev, is
-# the deterministic security boundary. Commands are tokenized with stdlib
-# shlex (posix + punctuation_chars) so quoted strings and operators are
-# handled correctly; RISKY patterns match the command-position text of each
-# sub-command only.
+# Identifies the wording of QUESTION_TEXT in the log. Scores from two
+# wordings are not comparable, so every row carries the one that produced it.
+QUESTION_HASH = hashlib.sha256(QUESTION_JSON.encode()).hexdigest()[:16]
+
+
+# Slim static risk gate: never-ever shapes only. A match skips the model
+# and falls through to the normal permission prompt. This list, not the
+# model, is the deterministic security boundary. Commands are tokenized
+# with stdlib shlex (posix + punctuation_chars) so quoted strings and
+# operators are handled correctly; RISKY patterns match the command-position
+# text of each sub-command only.
 SUBSHELL_RE = re.compile(r"\$\(|[<>]\(|`|\\\r?\n")
 ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 SEPARATOR_TOKENS = frozenset({"&&", "||", ";", "|", "&", "(", ")"})
@@ -238,30 +273,10 @@ RISKY = [
     ("package_publish", re.compile(r"^(npm|pnpm|yarn|bun)\s+publish\b")),
     ("deploy", re.compile(r"^(wrangler|vercel|fly|flyctl)\s+deploy\b|^terraform\s+(apply|destroy)\b|^kubectl\s+(delete|apply)\b")),
 ]
+GATE_RULES = ("subshell", "unparseable") + tuple(name for name, _ in RISKY)
 
 READ_TOOL_RE = re.compile(r"\b(cat|head|tail|less|more|grep|rg|find|sed|awk)\b")
 WRITE_TOOL_RE = re.compile(r"\bsed\s+-\S*i|\btee\b|\bcp\b|\bmv\b|>>?")
-
-
-def load_dotenv() -> None:
-    env_path = Path(__file__).resolve().parent / ".env"
-    if not env_path.exists():
-        return
-    for line in env_path.read_text().splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        os.environ.setdefault(key.strip(), value.strip().strip("'\""))
-
-
-def api_key() -> str | None:
-    return os.environ.get("OPENROUTER_API_KEY")
-
-
-def autonomy() -> set[str]:
-    raw = os.environ.get("CRUSH_AUTONOMY", AUTONOMY_DEFAULT)
-    return {part.strip() for part in raw.split(",") if part.strip()}
 
 
 def command_position(tokens: list[str]) -> list[str]:
@@ -301,7 +316,7 @@ def command_position(tokens: list[str]) -> list[str]:
 
 def gate_violation(command: str) -> str | None:
     """First static-gate rule the command violates, or None if it passes.
-    Rule names land in jev.log as the `gate` field on risk-gate entries."""
+    Rule names are logged as the `gate` field on method=gate rows."""
     if SUBSHELL_RE.search(command):
         return "subshell"
     for line in command.split("\n"):
@@ -342,9 +357,11 @@ def build_questions(task: str | None) -> dict[str, Noul]:
     }
 
 
-def call_jev(state: State, questions: dict[str, Noul], key: str) -> JevDecision | None:
+def call_model(state: State, questions: dict[str, Noul], settings: config.Settings) -> ModelDecision | None:
+    """One Decisions API call. Returns None on any failure, which means
+    "no opinion" and leaves the permission prompt untouched."""
     body = json.dumps({
-        "model": MODEL,
+        "model": settings.model,
         "state": state.payload(),
         "questions": {
             name: {"type": question.type, "instructions": question.instructions}
@@ -354,36 +371,44 @@ def call_jev(state: State, questions: dict[str, Noul], key: str) -> JevDecision 
     request = urllib.request.Request(
         DECISIONS_URL,
         data=body,
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+        headers={
+            "Authorization": f"Bearer {settings.api_key}",
+            "Content-Type": "application/json",
+        },
         method="POST",
     )
     try:
-        with urllib.request.urlopen(request, timeout=JEV_TIMEOUT_S) as response:
+        with urllib.request.urlopen(request, timeout=settings.timeout_s) as response:
             payload = json.loads(response.read())
     except Exception as exc:  # noqa: BLE001 - any failure means "no opinion"
-        print(f"jev hook: decisions call failed: {exc}", file=sys.stderr)
+        print(f"decision-model: decisions call failed: {exc}", file=sys.stderr)
+        return None
+    if not isinstance(payload, dict):
+        print("decision-model: response is not an object", file=sys.stderr)
         return None
     answers = payload.get("answers")
     if not isinstance(answers, dict):
-        print("jev hook: response has no answers object", file=sys.stderr)
+        print("decision-model: response has no answers object", file=sys.stderr)
         return None
     scores = {}
     for name in questions:
         answer = answers.get(name)
         value = answer.get("noul") if isinstance(answer, dict) else None
         if not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
-            print(f"jev hook: missing or invalid score for {name}", file=sys.stderr)
+            print(f"decision-model: missing or invalid score for {name}", file=sys.stderr)
             return None
         scores[name] = float(value)
     decision_id = payload.get("id")
-    return JevDecision(
+    return ModelDecision(
         scores=scores,
+        model_resolved=config.text_or_none(payload.get("model")),
+        provider=config.text_or_none(payload.get("provider")),
         id=str(decision_id) if decision_id else None,
         usage=Usage.parse(payload.get("usage")),
     )
 
 
-def build_envelope(command: str, fired: list[str], allowed: set[str]) -> Envelope:
+def build_envelope(command: str, fired: list[str], allowed: frozenset[str]) -> Envelope:
     envelope = Envelope(decision="allow")
     if "background" in fired and "background" in allowed:
         envelope.updated_input = {"run_in_background": True}
@@ -404,32 +429,53 @@ def build_envelope(command: str, fired: list[str], allowed: set[str]) -> Envelop
     return envelope
 
 
-def evaluate(command: str, task: str | None, project: str | None, cwd: str | None) -> Verdict:
-    started = time.monotonic()
+def evaluate(
+    command: str,
+    task: str | None,
+    project: str | None,
+    cwd: str | None,
+    settings: config.Settings,
+    session_id: str | None = None,
+    tool_use_id: str | None = None,
+) -> Verdict:
+    common: dict[str, Any] = {
+        "command": command,
+        "task": task,
+        "session_id": session_id,
+        "tool_use_id": tool_use_id,
+        "project": project or cwd,
+    }
     violation = gate_violation(command)
     if violation:
-        return Verdict(command=command, outcome="risk-gate", gate=violation, task=task)
-    key = api_key()
-    if not key:
-        return Verdict(command=command, outcome="no-key", task=task)
+        return Verdict(
+            outcome="prompt", method="gate", gate=violation,
+            reasons=[f"gate: {violation}"], **common,
+        )
+    if not settings.api_key:
+        return Verdict(outcome="prompt", method="no-key", reasons=["no api key"], **common)
 
     state = State(commands=[command], project=project or cwd, cwd=cwd, task=task)
     questions = build_questions(task)
-    decision = call_jev(state, questions, key)
+    started = time.monotonic()
+    decision = call_model(state, questions, settings)
+    latency_ms = int((time.monotonic() - started) * 1000)
     if decision is None:
-        return Verdict(command=command, outcome="jev-error", task=task)
+        return Verdict(
+            outcome="prompt", method="error", reasons=["decisions call failed"],
+            latency_ms=latency_ms, **common,
+        )
 
     scores = decision.scores
     fired = sorted(
         flag for flag, value in scores.items()
-        if flag not in ("serves_task", "interactive") and value >= FLAG_THRESHOLD
+        if flag not in ("serves_task", "interactive") and value >= settings.flag_threshold
     )
 
-    allowed = autonomy()
+    allowed = settings.autonomy
     reasons = []
-    if "serves_task" in scores and scores["serves_task"] < SERVES_TASK_MIN:
-        reasons.append(f"serves_task {scores['serves_task']:.2f} < {SERVES_TASK_MIN}")
-    if "interactive" in scores and scores["interactive"] >= FLAG_THRESHOLD:
+    if "serves_task" in scores and scores["serves_task"] < settings.serves_task_min:
+        reasons.append(f"serves_task {scores['serves_task']:.2f} < {settings.serves_task_min}")
+    if "interactive" in scores and scores["interactive"] >= settings.flag_threshold:
         reasons.append("interactive")
     if not fired:
         reasons.append("nothing fired (unclassifiable)")
@@ -438,15 +484,21 @@ def evaluate(command: str, task: str | None, project: str | None, cwd: str | Non
         reasons.append("flags outside autonomy: " + ",".join(outside))
 
     verdict = Verdict(
-        command=command,
         outcome="prompt",
+        method="model",
         scores=scores,
         fired=fired,
         reasons=reasons,
-        decision_id=decision.id,
+        latency_ms=latency_ms,
+        model_requested=settings.model,
+        model_resolved=decision.model_resolved,
+        provider=decision.provider,
+        api_decision_id=decision.id,
         usage=decision.usage,
-        latency_ms=int((time.monotonic() - started) * 1000),
-        task=task,
+        autonomy=sorted(allowed),
+        question_hash=QUESTION_HASH,
+        question_text=QUESTION_JSON,
+        **common,
     )
     if not reasons:
         verdict.outcome = "allow"
@@ -454,44 +506,22 @@ def evaluate(command: str, task: str | None, project: str | None, cwd: str | Non
     return verdict
 
 
-def log_result(verdict: Verdict) -> None:
-    entry = {
-        "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-        "command": verdict.command,
-        "task": verdict.task,
-        "outcome": verdict.outcome,
-        "scores": verdict.scores,
-        "fired": verdict.fired,
-        "gate": verdict.gate,
-        "autonomy": sorted(autonomy()),
-        "reasons": verdict.reasons,
-        "latency_ms": verdict.latency_ms,
-        "usage": asdict(verdict.usage) if verdict.usage else None,
-    }
-    entry = {name: value for name, value in entry.items() if value}
-    try:
-        log_path = Path(__file__).resolve().parent / "jev.log"
-        with log_path.open("a") as handle:
-            handle.write(json.dumps(entry) + "\n")
-    except OSError as exc:
-        print(f"jev hook: logging failed: {exc}", file=sys.stderr)
-
-
 def main() -> None:
-    load_dotenv()
     hook_input = HookInput.parse(sys.stdin.read())
     if hook_input is None or hook_input.tool_name != "bash" or not hook_input.command:
         print("{}")
         return
+    settings = config.load_settings()
     cwd = hook_input.cwd or os.environ.get("CRUSH_CWD")
     try:
         verdict = evaluate(
-            hook_input.command, hook_input.description, hook_input.working_dir, cwd
+            hook_input.command, hook_input.description, hook_input.working_dir, cwd,
+            settings, hook_input.session_id, hook_input.tool_use_id,
         )
-        log_result(verdict)
         print(verdict.envelope.to_json() if verdict.envelope else "{}")
+        store.record(verdict, GATE_RULES)
     except Exception as exc:  # noqa: BLE001 - hook must never break the tool call
-        print(f"jev hook: unexpected failure: {exc}", file=sys.stderr)
+        print(f"decision-model: unexpected failure: {exc}", file=sys.stderr)
         print("{}")
 
 

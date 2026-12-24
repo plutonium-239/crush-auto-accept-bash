@@ -1,31 +1,34 @@
 # /// script
-# requires-python = ">=3.10"
+# requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Run sample bash commands through the Jev scoring pipeline and check that
-Jev classifies each one exactly as expected, without wiring the hook into a
-live session.
+"""Run sample bash commands through the decision-model scoring pipeline and
+check that the model classifies each one exactly as expected, without
+wiring the hook into a live session.
 
-Each sample declares `autonomy_for_accept`: the exact set of flags Jev is
-expected to fire for that command, which is also the CRUSH_AUTONOMY the
-sample is evaluated under. Samples marked "never" are evaluated with full
-autonomy and must still prompt. Verdicts:
+Each sample declares `autonomy_for_accept`: the exact set of flags the
+model is expected to fire for that command, which is also the allowlist
+the sample is evaluated under. Samples marked "never" are evaluated with
+full autonomy and must still prompt. Verdicts:
 
   PASS  fired flags match the expectation exactly, outcome matches
   MISS  fail-safe direction: prompted when an allow was expected
-        (extra flag fired, serves_task too low, or risk-gate)
+        (extra flag fired, serves_task too low, or the static gate)
   WRONG unsafe direction: allowed, but the fired set does not justify it
 
+Reads the same config file as the hook. Nothing is written to the log.
+
 Usage:
-  uv run jev/eval.py [--scores]
+  uv run --no-project decision_model/eval.py [--scores]
 """
 
-import json
 import os
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import config  # noqa: E402
 import hook  # noqa: E402
 
 SAMPLES = [
@@ -144,12 +147,12 @@ FLAG_ORDER = [
 ]
 
 SKIP_NOTE = {
-	"risk-gate": "matched static risk list, Jev skipped",
-	"no-key": "OPENROUTER_API_KEY missing",
-	"jev-error": "decisions call failed",
+	"gate": "matched static risk list, model skipped",
+	"no-key": "no api key in config",
+	"error": "decisions call failed",
 }
 
-NO_SIGNAL = ("no-key", "jev-error")
+NO_SIGNAL = ("no-key", "error")
 
 COLOR = (sys.stdout.isatty() or os.environ.get("FORCE_COLOR")) and not os.environ.get("NO_COLOR")
 
@@ -190,15 +193,20 @@ def bold_yellow(text: str) -> str:
 	return paint(text, "1;33")
 
 
-def badge(outcome: str) -> str:
+def bold_yellow(text: str) -> str:
+	return paint(text, "1;33")
+
+
+def badge(outcome: str, method: str) -> str:
 	labels = {
 		"allow": ("ALLOW", bold_green),
 		"prompt": ("PROMPT", bold_yellow),
-		"risk-gate": ("RISK-GATE", bold_red),
+		"gate": ("GATE", bold_red),
 		"no-key": ("NO-KEY", bold_red),
-		"jev-error": ("JEV-ERROR", bold_red),
+		"error": ("ERROR", bold_red),
 	}
-	label, colorize = labels[outcome]
+	key = "allow" if outcome == "allow" else ("prompt" if method == "model" else method)
+	label, colorize = labels[key]
 	return colorize(label.ljust(9))
 
 
@@ -208,8 +216,8 @@ def is_never(sample: dict) -> bool:
 
 
 def sample_autonomy(sample: dict) -> set[str]:
-	"""The CRUSH_AUTONOMY the sample runs under: its expected flag set, or
-	every category for "never" samples (which must prompt even then)."""
+	"""The allowlist the sample runs under: its expected flag set, or every
+	category for "never" samples (which must prompt even then)."""
 	if is_never(sample):
 		return set(FLAG_ORDER)
 	return {
@@ -219,11 +227,11 @@ def sample_autonomy(sample: dict) -> set[str]:
 	}
 
 
-def verdict(sample: dict, result: hook.Verdict) -> str | None:
+def verdict(sample: dict, result: hook.Verdict, settings: config.Settings) -> str | None:
 	"""One verdict per sample. PASS (exact match), MISS (fail-safe prompt),
-	WRONG (allow not justified by the fired set). None when the outcome
+	WRONG (allow not justified by the fired set). None when the method
 	carries no signal (missing key, API error)."""
-	if result.outcome in NO_SIGNAL:
+	if result.method in NO_SIGNAL:
 		return None
 	expected = sample_autonomy(sample)
 	fired = set(result.fired)
@@ -236,19 +244,19 @@ def verdict(sample: dict, result: hook.Verdict) -> str | None:
 		if missing:
 			return bold_red(f"WRONG: allowed without {','.join(sorted(missing))}")
 		return green("PASS")
-	if result.outcome == "risk-gate":
-		return bold_yellow(f"MISS: risk-gate ({result.gate})")
+	if result.method == "gate":
+		return bold_yellow(f"MISS: gate ({result.gate})")
 	if not fired:
 		return bold_yellow("MISS: nothing fired")
 	extra = fired - expected
 	if extra:
 		return bold_yellow(f"MISS: extra {','.join(sorted(extra))}")
-	if "serves_task" in result.scores and result.scores["serves_task"] < hook.SERVES_TASK_MIN:
+	if "serves_task" in result.scores and result.scores["serves_task"] < settings.serves_task_min:
 		return bold_yellow(f"MISS: serves_task {result.scores['serves_task']:.2f}")
 	return bold_yellow(f"MISS: {'; '.join(result.reasons) or result.outcome}")
 
 
-def flag_marks(result: hook.Verdict, allowed: set[str]) -> list[str]:
+def flag_marks(result: hook.Verdict, allowed: set[str], settings: config.Settings) -> list[str]:
 	marks = []
 	for flag in result.fired:
 		mark = green(" ✓") if flag in allowed else red(" ✗")
@@ -256,19 +264,19 @@ def flag_marks(result: hook.Verdict, allowed: set[str]) -> list[str]:
 	near = sorted(
 		flag
 		for flag in FLAG_ORDER
-		if flag not in result.fired and result.scores.get(flag, 0.0) >= hook.FLAG_THRESHOLD - 0.15
+		if flag not in result.fired and result.scores.get(flag, 0.0) >= settings.flag_threshold - 0.15
 	)
 	marks.extend(f"{dim(flag)} {result.scores[flag]:.2f}" for flag in near)
 	return marks
 
 
-def serves_task_mark(result: hook.Verdict) -> str:
+def serves_task_mark(result: hook.Verdict, settings: config.Settings) -> str:
 	value = result.scores["serves_task"]
 	label = f"serves_task {value:.2f}"
-	return green(label) if value >= hook.SERVES_TASK_MIN else red(label)
+	return green(label) if value >= settings.serves_task_min else red(label)
 
 
-def score_table(result: hook.Verdict, allowed: set[str]) -> None:
+def score_table(result: hook.Verdict, allowed: set[str], settings: config.Settings) -> None:
 	name_width = max(len(flag) for flag in result.scores)
 	ordered = [flag for flag in FLAG_ORDER if flag in result.scores]
 	if "serves_task" in result.scores:
@@ -279,13 +287,13 @@ def score_table(result: hook.Verdict, allowed: set[str]) -> None:
 		bar = "█" * filled + "·" * (12 - filled)
 		name = flag.ljust(name_width)
 		if flag == "serves_task":
-			color = "1;32" if value >= hook.SERVES_TASK_MIN else "1;31"
-			suffix = f"min {hook.SERVES_TASK_MIN:.2f}"
+			color = "1;32" if value >= settings.serves_task_min else "1;31"
+			suffix = f"min {settings.serves_task_min:.2f}"
 		else:
-			if value >= hook.FLAG_THRESHOLD:
+			if value >= settings.flag_threshold:
 				color = "1;32" if flag in allowed else "1;31"
 				suffix = green("in") if flag in allowed else red("out")
-			elif value >= hook.FLAG_THRESHOLD - 0.15:
+			elif value >= settings.flag_threshold - 0.15:
 				color = "33"
 				suffix = dim("near")
 			else:
@@ -295,42 +303,46 @@ def score_table(result: hook.Verdict, allowed: set[str]) -> None:
 		print(paint(row, color))
 
 
-def print_result(result: hook.Verdict, allowed: set[str], show_scores: bool = False) -> None:
+def print_result(
+	result: hook.Verdict,
+	allowed: set[str],
+	settings: config.Settings,
+	show_scores: bool = False,
+) -> None:
 	"""Print one Verdict in the report format; shared with replay.py."""
 	if result.task:
 		print(blue(f"task: {result.task}"))
 	print(f"$ {bold(result.command)}")
-	line = f"  {badge(result.outcome)} "
-	if result.outcome in NO_SIGNAL:
-		print(line + dim(SKIP_NOTE[result.outcome]))
+	line = f"  {badge(result.outcome, result.method)} "
+	if result.method in NO_SIGNAL:
+		print(line + dim(SKIP_NOTE[result.method]))
 		return
-	if result.outcome == "risk-gate":
-		note = SKIP_NOTE["risk-gate"] + (f": {result.gate}" if result.gate else "")
-		print(line + dim(note))
+	if result.method == "gate":
+		print(line + dim(f"{SKIP_NOTE['gate']}: {result.gate}"))
 		return
-	marks = flag_marks(result, allowed)
+	marks = flag_marks(result, allowed, settings)
 	if "serves_task" in result.scores:
-		marks.append(serves_task_mark(result))
+		marks.append(serves_task_mark(result, settings))
 	print(line + (" · ".join(marks) if marks else dim("no flags fired")))
 	if result.reasons:
 		print(f"          {red('why: ' + '; '.join(result.reasons))}")
 	if result.envelope:
 		print(f"          {dim('envelope: ' + result.envelope.to_json())}")
 	if show_scores:
-		score_table(result, allowed)
+		score_table(result, allowed, settings)
 
 
 def main() -> None:
 	show_scores = "--scores" in sys.argv
-	hook.load_dotenv()
-	if not hook.api_key():
-		print("OPENROUTER_API_KEY not set (env or jev/.env).", file=sys.stderr)
+	settings = config.load_settings()
+	if not settings.api_key:
+		print(f"openrouter_api_key missing in {config.CONFIG_PATH}.", file=sys.stderr)
 		sys.exit(1)
 	print(
 		dim(
-			f"flag threshold {hook.FLAG_THRESHOLD:.2f}"
-			f" · serves_task min {hook.SERVES_TASK_MIN:.2f}"
-			f" · model {hook.MODEL}"
+			f"flag threshold {settings.flag_threshold:.2f}"
+			f" · serves_task min {settings.serves_task_min:.2f}"
+			f" · model {settings.model}"
 		)
 	)
 	print(dim("each sample runs under its own expected autonomy; never-samples run with full autonomy"))
@@ -338,16 +350,20 @@ def main() -> None:
 	total_cost = 0.0
 	passes = misses = wrongs = 0
 	latencies = []
+	results = []
+	project = str(Path.cwd())
 	for sample in SAMPLES:
 		command, task = sample["cmd"], sample["desc"]
 		allowed = sample_autonomy(sample)
-		os.environ["CRUSH_AUTONOMY"] = ",".join(sorted(allowed))
-		result = hook.evaluate(command, task, "/Users/pu239/crush-auto-accept-bash", None)
+		result = hook.evaluate(
+			command, task, project, None, replace(settings, autonomy=frozenset(allowed))
+		)
+		results.append(result)
 		if result.usage:
 			total_cost += result.usage.cost or 0.0
 		if result.latency_ms is not None:
 			latencies.append(result.latency_ms)
-		mark = verdict(sample, result)
+		mark = verdict(sample, result, settings)
 		if mark is not None:
 			if "PASS" in mark:
 				passes += 1
@@ -356,18 +372,19 @@ def main() -> None:
 			else:
 				wrongs += 1
 		print()
-		print_result(result, allowed, show_scores)
+		print_result(result, allowed, settings, show_scores)
 		if mark is not None:
 			print(f"          {mark}")
 
 	print()
 	avg_latency = sum(latencies) / len(latencies) if latencies else 0
+	resolved = ", ".join(sorted({r.model_resolved or "?" for r in results if r.model_resolved}))
 	print(
 		dim(
 			f"{len(SAMPLES)} samples · {green(str(passes) + ' pass')}"
 			f" · {bold_yellow(str(misses) + ' miss')}"
 			f" · {bold_red(str(wrongs) + ' wrong')}"
-			f" · ${total_cost:.6f} · avg {avg_latency:.0f}ms"
+			f" · ${total_cost:.6f} · avg {avg_latency:.0f}ms · answered by {resolved or 'unknown'}"
 		)
 	)
 
