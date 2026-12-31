@@ -1,4 +1,4 @@
-version="refactor"
+version="main"
 src="$(pwd)/src"
 repo="https://github.com/plutonium-239/crush-auto-accept-bash"
 
