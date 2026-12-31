@@ -36,15 +36,22 @@ chose when a prompt was shown.
 1. Copy `config.example.toml` to
    `~/.config/crush-auto-accept-bash/config.toml` and fill in
    `openrouter_api_key`. The hook never prompts for it.
-2. Install the plugin, which registers both hooks for `bash`:
+2. Install the plugin:
 
    ```bash
-   crush plugin install <github-owner>/crush-auto-accept-bash
+   crush plugin install plutonium-239/crush-auto-accept-bash
    ```
 
-   The plugin script is `decision-model.sh` at the repository root. It
-   runs `hook add` for `PreToolUse` and `PermissionResult`, each with a
-   5 second timeout.
+   Crush keeps only `decision-model.sh`, the plugin script at the
+   repository root. On every start that script checks for a checkout
+   beside it, clones the pinned version of the repository into `src/`
+   when the checkout is missing, and registers both hooks against it.
+   It needs `git` on your `PATH`.
+
+   The clone is deleted by `crush plugin update` and
+   `crush plugin uninstall`, so the script clones again after an update.
+   If the clone fails, the script registers nothing and bash calls get
+   the normal permission prompt.
 
 3. Restart crush.
 

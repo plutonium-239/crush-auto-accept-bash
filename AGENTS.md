@@ -11,7 +11,10 @@ Everything else falls through to the normal permission prompt.
   Makefile.
 - Each script carries its own metadata in the `# /// script` block (PEP 723), so
   everything runs through `uv run`.
-- `decision-model.sh` at the root is a crush plugin. It registers both hooks.
+- `decision-model.sh` at the root is a crush plugin. Crush's installer
+  keeps only that file, so it clones the pinned version of this repository
+  into `src/` beside itself and registers both hooks against that clone.
+  `git` must be on `PATH` for that step.
 - `temp_conv.txt` is the saved conversation in which the hook was designed. It
   explains why the design is the way it is. It still uses the old name "jev".
 
