@@ -197,6 +197,9 @@ def bold_yellow(text: str) -> str:
 	return paint(text, "1;33")
 
 
+USER_CHOICE = {"granted": ("allowed", green), "denied": ("denied", red), "cancelled": ("cancelled", dim)}
+
+
 def badge(outcome: str, method: str) -> str:
 	labels = {
 		"allow": ("ALLOW", bold_green),
@@ -316,18 +319,20 @@ def print_result(
 	line = f"  {badge(result.outcome, result.method)} "
 	if result.method in NO_SIGNAL:
 		print(line + dim(SKIP_NOTE[result.method]))
-		return
-	if result.method == "gate":
+	elif result.method == "gate":
 		print(line + dim(f"{SKIP_NOTE['gate']}: {result.gate}"))
-		return
-	marks = flag_marks(result, allowed, settings)
-	if "serves_task" in result.scores:
-		marks.append(serves_task_mark(result, settings))
-	print(line + (" · ".join(marks) if marks else dim("no flags fired")))
-	if result.reasons:
-		print(f"          {red('why: ' + '; '.join(result.reasons))}")
-	if result.envelope:
-		print(f"          {dim('envelope: ' + result.envelope.to_json())}")
+	else:
+		marks = flag_marks(result, allowed, settings)
+		if "serves_task" in result.scores:
+			marks.append(serves_task_mark(result, settings))
+		print(line + (" · ".join(marks) if marks else dim("no flags fired")))
+		if result.reasons:
+			print(f"          {red('why: ' + '; '.join(result.reasons))}")
+		if result.envelope:
+			print(f"          {dim('envelope: ' + result.envelope.to_json())}")
+	if result.user_decision in USER_CHOICE:
+		word, color = USER_CHOICE[result.user_decision]
+		print(f"  {color('user ' + word)}")
 	if show_scores:
 		score_table(result, allowed, settings)
 

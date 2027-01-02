@@ -85,7 +85,7 @@ class Envelope:
     context: list[str] = field(default_factory=list)
 
     def to_json(self) -> str:
-        payload = {"version": 1}
+        payload: dict[str, Any] = {"version": 1}
         if self.decision:
             payload["decision"] = self.decision
         if self.updated_input:
@@ -123,6 +123,7 @@ class Verdict:
     project: str | None = None
     question_hash: str | None = None
     question_text: str | None = None
+    user_decision: str | None = None
 
     @classmethod
     def from_row(cls, row: dict) -> Verdict:
@@ -147,6 +148,7 @@ class Verdict:
             session_id=row.get("session"),
             tool_use_id=row.get("tool_use_id"),
             project=row.get("project"),
+            user_decision=row.get("user_decision"),
         )
 
 
