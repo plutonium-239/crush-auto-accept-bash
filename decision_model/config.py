@@ -24,6 +24,7 @@ class Settings:
     serves_task_min: float = 0.9
     timeout_s: float = 3.0
     autonomy: frozenset[str] = frozenset({AUTONOMY_DEFAULT})
+    decisions_url: str = "https://openrouter.ai/api/v1/decisions"
 
 
 def text_or_none(value: object) -> str | None:
@@ -66,4 +67,5 @@ def load_settings(path: Path = CONFIG_PATH) -> Settings:
         serves_task_min=_number(data, "serves_task_min", 0.9),
         timeout_s=_number(data, "timeout_s", 3.0),
         autonomy=autonomy,
+        decisions_url=_text(data, "decisions_api_url", "https://openrouter.ai/api/v1/decisions")
     )

@@ -23,8 +23,6 @@ from typing import Any
 import config
 import store
 
-DECISIONS_URL = "https://openrouter.ai/api/v1/decisions"
-
 
 @dataclass(frozen=True)
 class Noul:
@@ -369,7 +367,7 @@ def call_model(state: State, questions: dict[str, Noul], settings: config.Settin
         },
     }).encode()
     request = urllib.request.Request(
-        DECISIONS_URL,
+        settings.decisions_url,
         data=body,
         headers={
             "Authorization": f"Bearer {settings.api_key}",
